@@ -1,20 +1,22 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
+const multer = require('multer'); // NOUVEAU : pour l'upload de PDF
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Client Supabase avec la clé service_role (accès total, jamais exposée côté client)
+// Client Supabase avec la clé service_role
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
+// Configuration de multer (garde le fichier en mémoire temporairement)
+const upload = multer({ storage: multer.memoryStorage() });
+
 // Middleware
-// ⚠️ On autorise votre futur site GitHub Pages et le local pour tester
 app.use(cors());
 app.use(express.json());
 
@@ -29,180 +31,143 @@ function requireAdmin(req, res, next) {
 
 // ============ ROUTES PUBLIQUES ============
 
-// Lister les tuteurs avec leurs matières
+// 1. Lister les tuteurs avec leurs matières
 app.get('/api/tuteurs', async (req, res) => {
   const { data, error } = await supabase
     .from('tuteurs')
-    .select(`
-      id, nom_complet, niveau,
-      tuteur_matieres ( matiere_id, matieres ( id, nom ) )
-    `);
-
+    .select(`id, nom_complet, niveau, tuteur_matieres ( matiere_id, matieres ( id, nom ) )`);
   if (error) return res.status(500).json({ error: error.message });
   res.json(data);
 });
 
-// Lister les matières
+// 2. Lister les matières
 app.get('/api/matieres', async (req, res) => {
   const { data, error } = await supabase.from('matieres').select('*');
   if (error) return res.status(500).json({ error: error.message });
   res.json(data);
 });
 
-// Soumettre une évaluation anonyme
-app.post('/api/evaluations', async (req, res) => {
-  const {
-    tuteur_id, matiere_id, evaluateur_id,
-    note_clarte, note_courtoisie, note_pedagogie, commentaire
-  } = req.body;
+// 3. Voir les séances (sans le lien Meet pour la sécurité)
+app.get('/api/seances', async (req, res) => {
+  const { data, error } = await supabase
+    .from('seances')
+    .select(`
+      id, titre, description, date_seance, heure_debut, heure_fin, statut,
+      matieres ( nom ),
+      tuteurs ( nom_complet )
+    `)
+    .order('date_seance', { ascending: true });
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
 
-  // Validation basique
-  if (!tuteur_id || !matiere_id || !evaluateur_id ||
-      !note_clarte || !note_courtoisie || !note_pedagogie) {
-    return res.status(400).json({ error: 'Champs manquants.' });
+// 4. Rejoindre une séance (enregistre la présence et donne le lien Meet)
+app.post('/api/seances/:id/rejoindre', async (req, res) => {
+  const seanceId = req.params.id;
+  const { prenom } = req.body;
+
+  if (!prenom || prenom.trim() === '') {
+    return res.status(400).json({ error: 'Le prénom est obligatoire.' });
   }
 
-  // Hacher l'identifiant anonyme pour ne jamais stocker l'ID brut
-  const evaluateur_hash = crypto
-    .createHash('sha256')
-    .update(evaluateur_id)
-    .digest('hex');
+  const { data: seance, error: errSeance } = await supabase
+    .from('seances')
+    .select('lien_meet, statut')
+    .eq('id', seanceId)
+    .single();
 
-  const { error } = await supabase.from('evaluations').insert({
-    tuteur_id,
-    matiere_id,
-    evaluateur_hash,
-    note_clarte,
-    note_courtoisie,
-    note_pedagogie,
-    commentaire: commentaire?.trim() || null
+  if (errSeance || !seance) return res.status(404).json({ error: 'Séance introuvable.' });
+  if (seance.statut === 'annulee') return res.status(403).json({ error: 'Cette séance a été annulée.' });
+
+  const { error: errPresence } = await supabase.from('presences').insert({
+    seance_id: seanceId,
+    etudiant_prenom: prenom.trim()
   });
 
-  if (error) {
-    // Gérer le doublon (contrainte UNIQUE)
-    if (error.code === '23505') {
-      return res.status(409).json({
-        error: 'Vous avez déjà évalué ce tuteur pour cette matière.'
-      });
-    }
-    return res.status(500).json({ error: error.message });
-  }
+  if (errPresence) return res.status(500).json({ error: errPresence.message });
 
-  res.status(201).json({ message: 'Évaluation enregistrée.' });
+  res.json({ lien_meet: seance.lien_meet });
+});
+
+// 5. Récupérer le lien du PDF de l'emploi du temps
+app.get('/api/emploi-du-temps', async (req, res) => {
+  const { data } = supabase.storage.from('emplois-du-temps').getPublicUrl('emploi_du_temps.pdf');
+  res.json({ url: data.publicUrl });
 });
 
 // ============ ROUTES ADMIN (protégées) ============
 
-// Ajouter un tuteur
+// 6. Ajouter un tuteur
 app.post('/api/admin/tuteurs', requireAdmin, async (req, res) => {
   const { nom_complet, niveau, matieres } = req.body;
-
   if (!nom_complet || !niveau || !matieres?.length) {
     return res.status(400).json({ error: 'Données incomplètes.' });
   }
 
-  // Insérer le tuteur
   const { data: tuteur, error: errTuteur } = await supabase
-    .from('tuteurs')
-    .insert({ nom_complet, niveau })
-    .select()
-    .single();
-
+    .from('tuteurs').insert({ nom_complet, niveau }).select().single();
   if (errTuteur) return res.status(500).json({ error: errTuteur.message });
 
-  // Insérer les liaisons avec les matières
-  const liaisons = matieres.map(matiere_id => ({
-    tuteur_id: tuteur.id,
-    matiere_id
-  }));
-
-  const { error: errLiaisons } = await supabase
-    .from('tuteur_matieres')
-    .insert(liaisons);
-
+  const liaisons = matieres.map(matiere_id => ({ tuteur_id: tuteur.id, matiere_id }));
+  const { error: errLiaisons } = await supabase.from('tuteur_matieres').insert(liaisons);
   if (errLiaisons) return res.status(500).json({ error: errLiaisons.message });
 
   res.status(201).json(tuteur);
 });
 
-// Supprimer un tuteur
+// 7. Supprimer un tuteur
 app.delete('/api/admin/tuteurs/:id', requireAdmin, async (req, res) => {
-  const { error } = await supabase
-    .from('tuteurs')
-    .delete()
-    .eq('id', req.params.id);
-
+  const { error } = await supabase.from('tuteurs').delete().eq('id', req.params.id);
   if (error) return res.status(500).json({ error: error.message });
   res.json({ message: 'Tuteur supprimé.' });
 });
 
-// Récupérer les résultats (moyennes par tuteur/matière)
-app.get('/api/admin/resultats', requireAdmin, async (req, res) => {
-  // Récupérer toutes les évaluations avec les infos du tuteur et de la matière
-  const { data, error } = await supabase
-    .from('evaluations')
-    .select(`
-      tuteur_id, matiere_id,
-      note_clarte, note_courtoisie, note_pedagogie,
-      tuteurs ( nom_complet, niveau ),
-      matieres ( nom )
-    `);
+// 8. Créer une séance
+app.post('/api/admin/seances', requireAdmin, async (req, res) => {
+  const { matiere_id, tuteur_id, titre, description, date_seance, heure_debut, heure_fin, lien_meet } = req.body;
+  
+  const { data, error } = await supabase.from('seances').insert({
+    matiere_id, tuteur_id, titre, description, date_seance, heure_debut, heure_fin, lien_meet
+  }).select().single();
 
   if (error) return res.status(500).json({ error: error.message });
-
-  // Calculer les moyennes côté serveur (plus simple à faire en JS qu'en SQL)
-  const groups = {};
-  data.forEach(e => {
-    const key = `${e.tuteur_id}_${e.matiere_id}`;
-    if (!groups[key]) {
-      groups[key] = {
-        tuteur: e.tuteurs.nom_complet,
-        niveau: e.tuteurs.niveau,
-        matiere: e.matieres.nom,
-        notes: { clarte: [], courtoisie: [], pedagogie: [] }
-      };
-    }
-    groups[key].notes.clarte.push(e.note_clarte);
-    groups[key].notes.courtoisie.push(e.note_courtoisie);
-    groups[key].notes.pedagogie.push(e.note_pedagogie);
-  });
-
-  const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
-
-  const resultats = Object.values(groups).map(g => ({
-    tuteur: g.tuteur,
-    niveau: g.niveau,
-    matiere: g.matiere,
-    nombre_avis: g.notes.clarte.length,
-    moyenne_clarte: avg(g.notes.clarte).toFixed(2),
-    moyenne_courtoisie: avg(g.notes.courtoisie).toFixed(2),
-    moyenne_pedagogie: avg(g.notes.pedagogie).toFixed(2),
-    moyenne_generale: (
-      (avg(g.notes.clarte) + avg(g.notes.courtoisie) + avg(g.notes.pedagogie)) / 3
-    ).toFixed(2)
-  }));
-
-  res.json(resultats);
+  res.status(201).json(data);
 });
 
-// Récupérer tous les commentaires
-app.get('/api/admin/commentaires', requireAdmin, async (req, res) => {
+// 9. Statistiques de présence pour les courbes
+app.get('/api/admin/stats-presences', requireAdmin, async (req, res) => {
   const { data, error } = await supabase
-    .from('evaluations')
+    .from('seances')
     .select(`
-      commentaire, date_evaluation,
-      note_clarte, note_courtoisie, note_pedagogie,
-      tuteurs ( nom_complet ),
-      matieres ( nom )
+      id, titre, date_seance, statut,
+      matieres ( nom ),
+      presences ( id, etudiant_prenom )
     `)
-    .not('commentaire', 'is', null)
-    .order('date_evaluation', { ascending: false });
-
+    .order('date_seance', { ascending: true });
   if (error) return res.status(500).json({ error: error.message });
   res.json(data);
 });
 
+// 10. Uploader l'emploi du temps PDF
+app.post('/api/admin/emploi-du-temps', requireAdmin, upload.single('pdf'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'Aucun fichier reçu.' });
+    
+    const { error } = await supabase.storage
+      .from('emplois-du-temps')
+      .upload('emploi_du_temps.pdf', req.file.buffer, {
+        contentType: 'application/pdf',
+        upsert: true
+      });
+
+    if (error) throw error;
+    res.json({ message: 'Emploi du temps mis à jour !' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Démarrer le serveur
 app.listen(PORT, () => {
-  console.log(`Backend démarré sur http://localhost:${PORT}`);
+  console.log(`✅ Backend démarré sur le port ${PORT}`);
 });
