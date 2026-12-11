@@ -14,7 +14,10 @@ const supabase = createClient(
 );
 
 // Middleware
-app.use(cors()); // En production, restreindre à l'URL de votre frontend
+// ⚠️ On autorise votre futur site GitHub Pages et le local pour tester
+app.use(cors({
+  origin: ['http://localhost:5500', 'http://127.0.0.1:5500', 'https://VOTRE_NOM.github.io']
+}));
 app.use(express.json());
 
 // Middleware d'authentification admin
