@@ -353,6 +353,43 @@ app.delete('/api/admin/presences/reset', requireStaff, async (req, res) => {
   }
 });
 
+// Supprimer un document (Admin/Répétiteur)
+app.delete('/api/admin/documents/:id', requireStaff, async (req, res) => {
+  try {
+    const docId = req.params.id;
+
+    // 1. On récupère l'URL du fichier pour connaître son nom
+    const { data: doc, error: errGet } = await supabase
+      .from('documents')
+      .select('fichier_url')
+      .eq('id', docId)
+      .single();
+
+    if (errGet || !doc) return res.status(404).json({ error: 'Document introuvable.' });
+
+    // 2. On extrait le nom du fichier depuis l'URL
+    const fileName = doc.fichier_url.split('/').pop();
+
+    // 3. On supprime le fichier physique dans Supabase Storage
+    const { error: errStorage } = await supabase.storage
+      .from('emplois-du-temps')
+      .remove([fileName]);
+    
+    if (errStorage) throw errStorage;
+
+    // 4. On supprime la ligne dans la base de données
+    const { error: errDb } = await supabase
+      .from('documents')
+      .delete()
+      .eq('id', docId);
+    
+    if (errDb) throw errDb;
+
+    res.json({ message: 'Document supprimé avec succès.' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // Démarrer le serveur
 app.listen(PORT, () => {
