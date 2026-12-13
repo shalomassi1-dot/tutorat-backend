@@ -179,6 +179,121 @@ app.post('/api/admin/emploi-du-temps', requireAdmin, upload.single('pdf'), async
   }
 });
 
+
+// Modifier un répétiteur (Admin)
+app.put('/api/admin/tuteurs/:id', requireAdmin, async (req, res) => {
+  const { nom_complet, niveau, matieres } = req.body;
+  const tuteurId = req.params.id;
+
+  if (!nom_complet || !niveau || !matieres?.length) {
+    return res.status(400).json({ error: 'Données incomplètes.' });
+  }
+
+  // 1. Mettre à jour les infos de base
+  const { error: errTuteur } = await supabase
+    .from('tuteurs')
+    .update({ nom_complet, niveau })
+    .eq('id', tuteurId);
+
+  if (errTuteur) return res.status(500).json({ error: errTuteur.message });
+
+  // 2. Mettre à jour les matières (on supprime les anciennes, on ajoute les nouvelles)
+  await supabase.from('tuteur_matieres').delete().eq('tuteur_id', tuteurId);
+  
+  const liaisons = matieres.map(matiere_id => ({ tuteur_id: tuteurId, matiere_id }));
+  const { error: errLiaisons } = await supabase.from('tuteur_matieres').insert(liaisons);
+  
+  if (errLiaisons) return res.status(500).json({ error: errLiaisons.message });
+
+  res.json({ message: 'Répétiteur modifié avec succès.' });
+});
+
+
+// Modifier une séance (Admin)
+app.put('/api/admin/seances/:id', requireAdmin, async (req, res) => {
+  const { matiere_id, tuteur_id, titre, description, date_seance, heure_debut, heure_fin, lien_meet } = req.body;
+  
+  const { error } = await supabase
+    .from('seances')
+    .update({ matiere_id, tuteur_id, titre, description, date_seance, heure_debut, heure_fin, lien_meet })
+    .eq('id', req.params.id);
+
+  if (error) return res.status(500).json({ error: error.message });
+  res.json({ message: 'Séance modifiée avec succès.' });
+});
+
+
+// Route pour l'admin : récupérer toutes les séances AVEC le lien Meet
+app.get('/api/admin/seances', requireAdmin, async (req, res) => {
+  const { data, error } = await supabase
+    .from('seances')
+    .select(`id, titre, description, date_seance, heure_debut, heure_fin, statut, lien_meet, matiere_id, tuteur_id, matieres ( nom ), tuteurs ( nom_complet )`)
+    .order('date_seance', { ascending: true });
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// 11. Créer un bilan (Admin ET Répétiteur)
+app.post('/api/admin/bilans', requireStaff, async (req, res) => {
+  const { seance_id, tuteur_id, notions_vues, difficultes, recommandations } = req.body;
+  
+  const { data, error } = await supabase.from('bilans').insert({
+    seance_id, tuteur_id, notions_vues, difficultes, recommandations
+  }).select().single();
+
+  if (error) {
+    // Gérer l'erreur si un bilan existe déjà pour cette séance
+    if (error.code === '23505') return res.status(409).json({ error: 'Un bilan existe déjà pour cette séance.' });
+    return res.status(500).json({ error: error.message });
+  }
+  res.status(201).json(data);
+});
+
+// 12. Lire les bilans (Admin ET Répétiteur)
+app.get('/api/admin/bilans', requireStaff, async (req, res) => {
+  const { data, error } = await supabase
+    .from('bilans')
+    .select(`
+      id, notions_vues, difficultes, recommandations, date_creation,
+      seances ( titre, date_seance, matieres ( nom ) ),
+      tuteurs ( nom_complet )
+    `)
+    .order('date_creation', { ascending: false });
+
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// 13. Statistiques globales pour les cartes du Dashboard
+app.get('/api/admin/stats-globales', requireStaff, async (req, res) => {
+  try {
+    // On lance toutes les requêtes en parallèle pour que ce soit rapide
+    const [seancesRes, tuteursRes, presencesRes] = await Promise.all([
+      supabase.from('seances').select('*', { count: 'exact', head: true }),
+      supabase.from('tuteurs').select('*', { count: 'exact', head: true }),
+      supabase.from('presences').select('etudiant_prenom')
+    ]);
+
+    if (seancesRes.error || tuteursRes.error || presencesRes.error) {
+      throw new Error('Erreur lors de la récupération des statistiques.');
+    }
+
+    // Calcul du nombre d'étudiants uniques (basé sur les prénoms saisis)
+    const presencesData = presencesRes.data || [];
+    const etudiantsUniques = new Set(presencesData.map(p => p.etudiant_prenom.toLowerCase().trim())).size;
+
+    res.json({
+      total_seances: seancesRes.count || 0,
+      total_tuteurs: tuteursRes.count || 0,
+      total_presences: presencesData.length,
+      total_etudiants_uniques: etudiantsUniques
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+
 // Démarrer le serveur
 app.listen(PORT, () => {
   console.log(`✅ Backend démarré sur le port ${PORT}`);
