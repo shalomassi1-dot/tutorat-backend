@@ -64,7 +64,7 @@ app.get('/api/seances', async (req, res) => {
   const { data, error } = await supabase
     .from('seances')
     .select(`
-      id, titre, description, date_seance, heure_debut, heure_fin, statut,
+      id, titre, description, date_seance, heure_debut, heure_fin, statut, tuteur_id,
       matieres ( nom ),
       tuteurs ( nom_complet )
     `)
@@ -288,6 +288,66 @@ app.get('/api/admin/stats-globales', requireStaff, async (req, res) => {
       total_presences: presencesData.length,
       total_etudiants_uniques: etudiantsUniques
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============ ROUTES MANQUANTES AJOUTÉES ============
+
+// Supprimer une séance
+app.delete('/api/admin/seances/:id', requireAdmin, async (req, res) => {
+  const { error } = await supabase.from('seances').delete().eq('id', req.params.id);
+  if (error) return res.status(500).json({ error: error.message });
+  res.json({ message: 'Séance supprimée.' });
+});
+
+// Lister les documents (Public)
+app.get('/api/documents', async (req, res) => {
+  const { data, error } = await supabase
+    .from('documents')
+    .select(`*, matieres ( nom )`)
+    .order('date_upload', { ascending: false });
+  if (error) return res.status(500).json({ error: error.message });
+  res.json(data);
+});
+
+// Uploader un document (Admin/Répétiteur)
+app.post('/api/admin/documents', requireStaff, upload.single('fichier'), async (req, res) => {
+  try {
+    const { titre, type_doc, matiere_id, uploadeur_nom } = req.body;
+    if (!req.file) return res.status(400).json({ error: 'Fichier manquant.' });
+
+    const fileName = `doc_${Date.now()}.pdf`;
+    
+    // Upload sur Supabase Storage
+    const { error: uploadError } = await supabase.storage
+      .from('emplois-du-temps')
+      .upload(fileName, req.file.buffer, { contentType: 'application/pdf' });
+    if (uploadError) throw uploadError;
+
+    const { data: urlData } = supabase.storage.from('emplois-du-temps').getPublicUrl(fileName);
+
+    // Insertion dans la base
+    const { error: dbError } = await supabase.from('documents').insert({
+      titre, type_doc, matiere_id, fichier_url: urlData.publicUrl, uploadeur_nom
+    });
+    if (dbError) throw dbError;
+
+    res.json({ message: 'Document ajouté avec succès !' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+
+// Supprimer toutes les présences (Réinitialiser le graphique)
+app.delete('/api/admin/presences/reset', requireStaff, async (req, res) => {
+  try {
+    // Supabase exige une condition (neq) pour autoriser une suppression globale
+    const { error } = await supabase.from('presences').delete().neq('id', 0); 
+    if (error) throw error;
+    res.json({ message: 'Graphique réinitialisé avec succès.' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
