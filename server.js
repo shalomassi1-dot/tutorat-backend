@@ -29,6 +29,18 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+// Vérification Admin OU Répétiteur (pour les routes partagées)
+function requireStaff(req, res, next) {
+  const token = req.headers.authorization?.replace('Bearer ', '');
+  const adminToken = process.env.ADMIN_SECRET_TOKEN;
+  const repToken = process.env.REPETITEUR_SECRET_TOKEN;
+
+  if (token !== adminToken && token !== repToken) {
+    return res.status(401).json({ error: 'Accès non autorisé.' });
+  }
+  next();
+}
+
 // ============ ROUTES PUBLIQUES ============
 
 // 1. Lister les tuteurs avec leurs matières
@@ -135,7 +147,7 @@ app.post('/api/admin/seances', requireAdmin, async (req, res) => {
 });
 
 // 9. Statistiques de présence pour les courbes
-app.get('/api/admin/stats-presences', requireAdmin, async (req, res) => {
+app.get('/api/admin/stats-presences', requireStaff, async (req, res) => {
   const { data, error } = await supabase
     .from('seances')
     .select(`
